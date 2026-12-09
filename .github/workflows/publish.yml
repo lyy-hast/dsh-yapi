@@ -44,4 +44,8 @@ jobs:
       - name: Publish to npm
         # OIDC 受信任发布：npm 根据 GitHub Actions 的签名身份授权，
         # 无需 NPM_TOKEN，也不会要求交互式 2FA。
-        run: npm publish --access public --provenance
+        env:
+          NPM_CONFIG_LOGLEVEL: silly
+        run: |
+          unset NODE_AUTH_TOKEN
+          npm publish --access public --provenance
