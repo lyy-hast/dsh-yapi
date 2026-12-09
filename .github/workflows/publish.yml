@@ -19,7 +19,8 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # npm stage publish 需要 npm CLI >= 11.15.0 / Node >= 22.14.0
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Verify tag matches package version
@@ -33,8 +34,11 @@ jobs:
           fi
           echo "发布版本 $VERSION"
 
-      - name: Publish to npm
-        run: npm publish --access public
+      - name: Stage on npm
+        # 一次性引导：npm stage publish 不需要 2FA，且支持尚不存在的包
+        # （会生成 0.0.0-stage 占位版本）。维护者在 npmjs.com 用本人 2FA
+        # 批准暂存版本后，再迁移到 OIDC 受信任发布（见仓库说明）。
+        run: npm stage publish --access public
         env:
           # 在仓库 Settings → Secrets and variables → Actions 中添加 NPM_TOKEN
           # （兼容已有的旧名称 NPM；两者都不存在时会因缺少令牌发布失败）
