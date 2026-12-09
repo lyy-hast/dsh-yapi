@@ -16,18 +16,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           # OIDC 受信任发布需要 npm CLI >= 11.5.1 / Node >= 22.14.0
-          # registry-url 是 npm OIDC 的必需配置；不要传 NODE_AUTH_TOKEN
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
-          # setup-node 默认把 github.token 导出为 NODE_AUTH_TOKEN，
-          # npm 会拿它去 npmjs 鉴权并遮蔽 OIDC；显式置空以启用 OIDC。
-          token: ''
 
       - name: Verify tag matches package version
         if: github.event_name == 'release'
