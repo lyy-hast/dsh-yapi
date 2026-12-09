@@ -25,6 +25,9 @@ jobs:
           # registry-url 是 npm OIDC 的必需配置；不要传 NODE_AUTH_TOKEN
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
+          # setup-node 默认把 github.token 导出为 NODE_AUTH_TOKEN，
+          # npm 会拿它去 npmjs 鉴权并遮蔽 OIDC；显式置空以启用 OIDC。
+          token: ''
 
       - name: Verify tag matches package version
         if: github.event_name == 'release'
