@@ -22,8 +22,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           # OIDC 受信任发布需要 npm CLI >= 11.5.1 / Node >= 22.14.0
+          # 不要设置 registry-url：setup-node 会据此写入 _authToken 并导出
+          # NODE_AUTH_TOKEN，从而遮蔽 OIDC 身份，导致 404。
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Verify tag matches package version
         if: github.event_name == 'release'
