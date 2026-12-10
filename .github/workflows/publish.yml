@@ -3,25 +3,23 @@ name: Publish to npm
 on:
   release:
     types: [published]
-  # 手动触发：用于补发已经创建过的 release（例如首次接入时补发 v1.1.1）
+  # 手动触发：用于补发已经创建过的 release
   workflow_dispatch:
 
 permissions:
   contents: read
-  # npm Trusted Publishing（OIDC）：不需要长期令牌
-  id-token: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v4
         with:
-          # OIDC 受信任发布需要 npm CLI >= 11.5.1 / Node >= 22.14.0
+          # npm stage publish 需要 npm CLI >= 11.15.0 / Node >= 22.14.0
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
@@ -36,22 +34,11 @@ jobs:
           fi
           echo "发布版本 $VERSION"
 
-      - name: Check OIDC environment
-        run: |
-          echo "ACTIONS_ID_TOKEN_REQUEST_URL: ${ACTIONS_ID_TOKEN_REQUEST_URL:+set}"
-          echo "ACTIONS_ID_TOKEN_REQUEST_TOKEN: ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+set}"
-
-      - name: Inspect OIDC claims
-        run: |
-          RESP=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm%3Aregistry.npmjs.org")
-          TOKEN=$(printf '%s' "$RESP" | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).value")
-          printf '%s' "$TOKEN" | cut -d. -f2 | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(JSON.parse(Buffer.from(s,'base64url').toString()),null,2)))"
-
-      - name: Publish to npm
-        # OIDC 受信任发布：npm 根据 GitHub Actions 的签名身份授权，
-        # 无需 NPM_TOKEN，也不会要求交互式 2FA。
+      - name: Stage on npm
+        # npm OIDC Trusted Publishing 目前对新建仓库的 immutable sub claim
+        # 会报 "package not found"（npm/cli#9969），因此暂用 staged publish：
+        # 不需要 2FA，维护者在 npmjs.com 用本人 2FA 批准后才真正发布。
+        run: npm stage publish --access public
         env:
-          NPM_CONFIG_LOGLEVEL: silly
-        run: |
-          unset NODE_AUTH_TOKEN
-          npm publish --access public --provenance
+          # 仓库 secret：优先 NPM_TOKEN，兼容旧名 NPM
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.NPM }}
