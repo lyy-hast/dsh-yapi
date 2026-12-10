@@ -41,6 +41,12 @@ jobs:
           echo "ACTIONS_ID_TOKEN_REQUEST_URL: ${ACTIONS_ID_TOKEN_REQUEST_URL:+set}"
           echo "ACTIONS_ID_TOKEN_REQUEST_TOKEN: ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+set}"
 
+      - name: Inspect OIDC claims
+        run: |
+          RESP=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm%3Aregistry.npmjs.org")
+          TOKEN=$(printf '%s' "$RESP" | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).value")
+          printf '%s' "$TOKEN" | cut -d. -f2 | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(JSON.parse(Buffer.from(s,'base64url').toString()),null,2)))"
+
       - name: Publish to npm
         # OIDC 受信任发布：npm 根据 GitHub Actions 的签名身份授权，
         # 无需 NPM_TOKEN，也不会要求交互式 2FA。
