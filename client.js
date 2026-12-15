@@ -507,14 +507,14 @@ window.__ModuleLoader__.load({
     const PLAN_ERROR = 'var(--dsw-alias-state-error-primary, #d92d20)'
 
     /**
-     * YAPI composer dock: badge + popover. The badge shows the write-plan
-     * state first (review / progress / result), falling back to the selected
-     * project name. The popover holds the plan review card, the project list
-     * and a requirement box that starts generation via /yapi-doc. Every action
-     * goes through session commands; no network calls and no credentials live
-     * in this component.
+     * YAPI picker (composer dock + New Session option row): badge + popover.
+     * The badge shows the write-plan state first (review / progress / result),
+     * falling back to the selected project name. The popover holds the plan
+     * review card, the project list and a requirement box that starts
+     * generation via /yapi-doc. Every action goes through session commands;
+     * no network calls and no credentials live in this component.
      */
-    function YapiPicker({ useProjection, t, yapiSelect, yapiDoc, yapiApprove, yapiCancel, yapiList }) {
+    function YapiPicker({ useProjection, t, yapiSelect, yapiDoc, yapiApprove, yapiCancel, yapiList, placement }) {
       const yapi = useProjection('yapi') || {}
       // The catalog is per-picker UI state refreshed from `/yapi-select list`;
       // it does not round-trip the session log (plugins must not append
@@ -646,7 +646,10 @@ window.__ModuleLoader__.load({
       })()
 
       const menuStyle = {
-        position: 'absolute', bottom: 'calc(100% + 6px)', left: 0, zIndex: 30,
+        position: 'absolute', bottom: 'calc(100% + 6px)', zIndex: 30,
+        // In the New Session row the picker sits at the right edge, so anchor
+        // the popover to its right edge or it would run off the viewport.
+        ...(placement === 'hero' ? { right: 0 } : { left: 0 }),
         minWidth: '300px', width: 'min(440px, 76vw)', padding: '10px',
         display: 'flex', flexDirection: 'column', gap: '10px',
         borderRadius: 'var(--dsw-radius-md, 12px)',
@@ -1199,28 +1202,40 @@ window.__ModuleLoader__.load({
           if (!last) return null
           try { return JSON.parse(last[1]) } catch { return null }
         }
+        const yapiPickerFace = (sessionId) => ({
+          yapiSelect: (id) => runCommand(sessionId, `/yapi-select${id ? ` ${id}` : ''}`),
+          yapiList: async () => {
+            const { error, text } = await runCommandRaw(sessionId, '/yapi-select list')
+            const marker = text ? parseStateMarker(text) : null
+            return {
+              error,
+              projects: marker?.op === 'catalog' && Array.isArray(marker.projects) ? marker.projects : [],
+            }
+          },
+          yapiDoc: (notes) => runCommand(sessionId, `/yapi-doc${notes ? ` ${notes}` : ''}`),
+          yapiApprove: (planId, itemIds) => runCommand(
+            sessionId,
+            `/yapi-approve ${planId}${Array.isArray(itemIds) && itemIds.length > 0 ? ` ${itemIds.join(' ')}` : ' all'}`,
+          ),
+          yapiCancel: (planId) => runCommand(sessionId, `/yapi-cancel ${planId}`),
+        })
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock',
           id: 'dsh-yapi-picker',
           order: 8,
           locale: NS,
-          inject: (sessionId) => ({
-            yapiSelect: (id) => runCommand(sessionId, `/yapi-select${id ? ` ${id}` : ''}`),
-            yapiList: async () => {
-              const { error, text } = await runCommandRaw(sessionId, '/yapi-select list')
-              const marker = text ? parseStateMarker(text) : null
-              return {
-                error,
-                projects: marker?.op === 'catalog' && Array.isArray(marker.projects) ? marker.projects : [],
-              }
-            },
-            yapiDoc: (notes) => runCommand(sessionId, `/yapi-doc${notes ? ` ${notes}` : ''}`),
-            yapiApprove: (planId, itemIds) => runCommand(
-              sessionId,
-              `/yapi-approve ${planId}${Array.isArray(itemIds) && itemIds.length > 0 ? ` ${itemIds.join(' ')}` : ' all'}`,
-            ),
-            yapiCancel: (planId) => runCommand(sessionId, `/yapi-cancel ${planId}`),
-          }),
+          inject: yapiPickerFace,
+        }, YapiPicker))
+        // DSH renders conversation.composer.dock only for the docked
+        // 'composer' input bar. A New Session is the centered 'hero' variant,
+        // so the badge needs the New Session-only option row as well (the
+        // row shown beside workspace and agent-preset controls).
+        ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
+          name: 'conversation.hero.options',
+          id: 'dsh-yapi-picker-hero',
+          order: 20,
+          locale: NS,
+          inject: (sessionId) => ({ ...yapiPickerFace(sessionId), placement: 'hero' }),
         }, YapiPicker))
         // Register the row configuration page so the bundle's row on the
         // Plugins page gains a "Configure" control. Key must be

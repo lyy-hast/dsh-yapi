@@ -16,6 +16,7 @@
  */
 
 import { randomBytes, randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import z from '@deepseek-ai/schemastery'
 
 const SKILL_NAME = 'yapi-doc'
@@ -24,6 +25,37 @@ const CRED_OWNER = 'dsh-yapi'
 /** YAPI interface status: 'done' = 已完成, 'undone' = 未完成 (the server default).
  * Generated docs are marked done on both create and update. */
 const IFACE_STATUS = 'done'
+
+/**
+ * Durable memory of the last explicitly chosen YAPI project, one record per
+ * workspace. This is a plain DomainSpec object (not `defineDomain`) because
+ * @deepseek-ai/dsh-storage-domain is not importable from a profile-installed
+ * bundle; storageDomain.open() only needs name/version/tables and calls
+ * `valueSchema.parse` on every stored record.
+ */
+const WORKSPACE_SELECTION_DOMAIN = {
+  name: 'dsh_yapi_workspace_selections',
+  version: 1,
+  tables: {
+    selections: {
+      valueSchema: {
+        parse(value) {
+          if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+            throw new TypeError('workspace selection must be an object')
+          }
+          const projectId = typeof value.projectId === 'string' ? value.projectId : ''
+          if (projectId === '') throw new TypeError('workspace selection needs a projectId')
+          return {
+            projectId,
+            name: typeof value.name === 'string' ? value.name : '',
+            yapiId: typeof value.yapiId === 'string' ? value.yapiId : '',
+            updatedAt: Number.isFinite(value.updatedAt) ? value.updatedAt : 0,
+          }
+        },
+      },
+    },
+  },
+}
 
 /** Config holds only non-secret values and credential *references*.
  * `baseUrl` has NO default: it must be configured by the user. An empty value
@@ -1093,6 +1125,83 @@ export async function apply(ctx, config) {
   const adapter = new YapiAdapter(ctx, config)
   const stateBySession = new Map()
 
+  // Durable, workspace-scoped "last chosen project" memory. Optional: older
+  // profiles without storageDomain keep the old per-session selection only.
+  let selectionDomain = null
+  try {
+    const storageDomain = ctx.get('storageDomain')
+    if (storageDomain && typeof storageDomain.open === 'function') {
+      selectionDomain = await storageDomain.open(WORKSPACE_SELECTION_DOMAIN)
+      ctx.effect(() => () => selectionDomain.close())
+    }
+  } catch (error) {
+    ctx.logger.warn('dsh-yapi: workspace project memory is unavailable: %s', error?.message ?? String(error))
+  }
+
+  const workspaceSelectionKeys = (subject) => {
+    const keys = []
+    // A Workspace has a stable generated id; use it first when the session is
+    // already accounted to one (the common desktop path).
+    try {
+      const registry = ctx.get('workspaceRegistry')
+      const workspaces = registry && typeof registry.list === 'function' ? registry.list() : []
+      const hit = workspaces.find(w => Array.isArray(w.sessionIds) && w.sessionIds.includes(subject?.id))
+      if (hit?.id) keys.push(`workspace:${hit.id}`)
+    } catch { /* fall through to the directory key */ }
+    // The directory is always present on a SessionHeader (and also covers
+    // sessions that are not attached to a Workspace record, e.g. CLI use).
+    let cwd = typeof subject?.header?.cwd === 'string' ? subject.header.cwd : ''
+    if (cwd === '' && typeof subject?.cwd === 'string') cwd = subject.cwd
+    if (cwd === '') {
+      try {
+        const wd = ctx.get('workingDirectory')
+        if (wd && typeof wd.get === 'function' && subject?.id) cwd = wd.get(subject) ?? ''
+      } catch { /* no directory available */ }
+    }
+    if (typeof cwd === 'string' && cwd.trim() !== '') {
+      let canonical = cwd
+      try { canonical = realpathSync(cwd) } catch { /* keep the recorded spelling */ }
+      keys.push(`cwd:${canonical}`)
+    }
+    return [...new Set(keys)]
+  }
+
+  const rememberedWorkspaceSelection = (subject) => {
+    if (!selectionDomain || !subject) return undefined
+    try {
+      const table = selectionDomain.table('selections')
+      for (const key of workspaceSelectionKeys(subject)) {
+        const record = table.get(key)
+        if (!record) continue
+        const live = configuredProjects(config).find(p => p.id === record.projectId)
+        if (!live) continue // the project was removed from the config
+        return {
+          id: record.projectId,
+          yapiId: record.yapiId || '',
+          name: record.name || live.name || record.projectId,
+        }
+      }
+    } catch { /* memory is best-effort; never break selection */ }
+    return undefined
+  }
+
+  const rememberWorkspaceSelection = async (session, selected) => {
+    if (!selectionDomain || !session || !selected) return
+    const record = {
+      projectId: String(selected.id ?? ''),
+      name: String(selected.name ?? ''),
+      yapiId: String(selected.yapiId ?? ''),
+      updatedAt: Date.now(),
+    }
+    if (record.projectId === '') return
+    try {
+      const table = selectionDomain.table('selections')
+      await Promise.all(workspaceSelectionKeys(session).map(key => table.put(key, record)))
+    } catch (error) {
+      ctx.logger.warn('dsh-yapi: cannot save workspace project choice: %s', error?.message ?? String(error))
+    }
+  }
+
   const ai = {
     adapter,
     async describe() {
@@ -1138,8 +1247,9 @@ export async function apply(ctx, config) {
     },
     /**
      * Resolve the project to operate on. With multiple projects, an explicit
-     * selection (by local id) wins; otherwise the first configured project is
-     * used. This keeps agent tools working without a separate selection step.
+     * selection (by local id, including one restored from this workspace's
+     * memory) wins; otherwise the first configured project is used. This
+     * keeps agent tools working without a separate selection step.
      */
     async resolveProject(session, signal, preferredId) {
       const configured = await adapter.allProjects(signal)
@@ -1167,7 +1277,19 @@ export async function apply(ctx, config) {
       stateBySession.set(session, { ...prev, selected, at: Date.now() })
       return selected
     },
-    current(session) { return stateBySession.get(session)?.selected },
+    current(session) {
+      const hit = stateBySession.get(session)?.selected
+      if (hit) return hit
+      if (!session) return undefined
+      // A fresh session in this workspace inherits the last explicitly chosen
+      // project. Lazily materialize it into the per-session state so every
+      // caller (tools, commands, listProjects) sees the same selection.
+      const remembered = rememberedWorkspaceSelection(session)
+      if (!remembered) return undefined
+      const prev = stateBySession.get(session) ?? {}
+      stateBySession.set(session, { ...prev, selected: remembered, at: Date.now() })
+      return remembered
+    },
     /** Replace the host-side plan; the client sees it via the projection fold. */
     setPlan(session, plan) {
       const prev = stateBySession.get(session) ?? {}
@@ -1203,9 +1325,19 @@ export async function apply(ctx, config) {
     try {
       await ctx.sessionProjections.register({
         key: 'yapi',
-        stateVersion: 4,
+        stateVersion: 5,
         stateSchema: passSchema(),
-        init: foldInit,
+        // Seed the new session's view from this workspace's remembered choice:
+        // the badge then shows it before any yapi tool/command event exists.
+        init: (header) => {
+          const state = foldInit()
+          const remembered = rememberedWorkspaceSelection(header)
+          if (remembered) {
+            state.view.selectedId = remembered.id
+            state.view.selectedName = remembered.name
+          }
+          return state
+        },
         apply: yapiFold,
         wire: {
           viewSchema: passSchema(),
@@ -1296,6 +1428,7 @@ export async function apply(ctx, config) {
       const match = result.projects.find(p => String(p.id) === String(args.projectId) || String(p.yapiId) === String(args.projectId))
       if (!match) throw new Error(`yapi_projects: project ${args.projectId} is not configured or not accessible`)
       const selected = session ? ai.selectProject(session, match) : match
+      if (session) await rememberWorkspaceSelection(session, selected)
       return { projects: [], selected, note: 'Selected. Now run /yapi-doc (or follow the skill) to generate docs.' }
     },
   })
@@ -1919,6 +2052,7 @@ export async function apply(ctx, config) {
           const match = id ? projects.find(p => String(p.id) === id || String(p.yapiId) === id) : projects[0]
           if (!match) return { kind: 'error', text: `Project ${id} is not configured.` }
           const selected = session ? ai.selectProject(session, match) : match
+          if (session) await rememberWorkspaceSelection(session, selected)
           const marker = stateMarker({ op: 'selection', id: String(selected.id ?? ''), name: String(selected.name ?? '') })
           return { kind: 'success', text: `YAPI project selected: ${selected.name} (id ${selected.id}). Run /${SKILL_NAME} to generate docs.\n${marker}` }
         } catch (error) {
